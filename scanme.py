@@ -84,6 +84,7 @@ def grab_banner(host, ip, port, timeout):
             # Banner grabbing only: no credentials or data are sent, and scanners must be
             # able to read services with self-signed or mismatched certificates.
             ctx = ssl.create_default_context()
+            ctx.minimum_version = ssl.TLSVersion.TLSv1_2
             ctx.check_hostname = False
             ctx.verify_mode = ssl.CERT_NONE
             sock = ctx.wrap_socket(sock, server_hostname=host)
