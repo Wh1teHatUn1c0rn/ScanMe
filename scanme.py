@@ -1,122 +1,314 @@
-import warnings
-from cryptography.utils import CryptographyDeprecationWarning
+#!/usr/bin/env python3
+"""ScanMe: a multithreaded TCP port scanner with SYN scanning, decoys,
+fragmentation, randomized port order and banner grabbing.
 
-# Suppress CryptographyDeprecationWarnings
-warnings.filterwarnings("ignore", category=CryptographyDeprecationWarning)
-
-import socket
-import threading
+Only scan hosts you own or are authorized to test.
+"""
 import argparse
+import ipaddress
+import json
+import os
 import random
-from termcolor import colored
-from queue import Queue
-from scapy.all import IP, TCP, sr1, send
+import socket
+import ssl
+import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 
-# Define a queue to manage threads
-queue = Queue()
-open_ports = []
+try:
+    from termcolor import colored
+except ImportError:  # colors are optional
+    def colored(text, *_args, **_kwargs):
+        return text
 
-# Function to grab the banner from an open port
-def grab_banner(ip, port):
-    try:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.settimeout(1)
-        sock.connect((ip, port))
-        banner = sock.recv(1024).decode().strip()
-        sock.close()
-        return banner
-    except:
-        return "No banner"
+TLS_PORTS = {443, 465, 636, 853, 993, 995, 8443}
+HTTP_PORTS = {80, 81, 591, 3000, 5000, 8000, 8008, 8080, 8081, 8888}
+# ICMP "destination unreachable" codes that mean a firewall dropped the probe
+ICMP_FILTERED_CODES = {1, 2, 3, 9, 10, 13}
 
-# Function to scan ports with decoys and fragmentation
-def scan_port(ip, port, timeout, decoys=None, fragment=False):
-    try:
-        if decoys:
-            decoy_ips = decoys.split(',')
-            for decoy_ip in decoy_ips:
-                # Send decoy packets
-                pkt = IP(src=decoy_ip, dst=ip) / TCP(dport=port, flags="S")
-                send(pkt, verbose=False)
 
-        # Real scan packet
-        pkt = IP(dst=ip) / TCP(dport=port, flags="S")
-        
-        if fragment:
-            pkt = pkt.fragment(2)  
+# ---------------------------------------------------------------- helpers
 
-        # Send the packet and wait for a response
-        response = sr1(pkt, verbose=False, timeout=timeout)
-
-        if response is None:
-            print(colored(f"[-] Port {port} is filtered or closed", "red"))
+def parse_ports(spec):
+    """'22,80,8000-8010' -> sorted list of unique ports."""
+    ports = set()
+    for part in spec.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "-" in part:
+            lo, hi = (int(x) for x in part.split("-", 1))
+            if lo > hi:
+                lo, hi = hi, lo
+            ports.update(range(lo, hi + 1))
         else:
-            # Port is open, attempt banner grabbing
-            banner = grab_banner(ip, port)
-            print(colored(f"[+] Port {port} is open: {banner}", "green"))
-            open_ports.append((port, banner))
-    except Exception as e:
-        print(f"Error scanning port {port}: {e}")
-        pass
+            ports.add(int(part))
+    bad = [p for p in ports if not 1 <= p <= 65535]
+    if bad:
+        raise ValueError(f"ports must be between 1 and 65535, got {bad[:3]}")
+    return sorted(ports)
 
-# Function to handle threads
-def worker(ip, timeout, decoys, fragment):
-    while not queue.empty():
-        port = queue.get()
-        print(f"[DEBUG] Scanning port {port}")
-        scan_port(ip, port, timeout, decoys, fragment)
-        queue.task_done()
 
-# Main function to manage the scanning process
-def scan(target, ports, threads, timeout, decoys, fragment):
-    print('\n' + f"Starting Fucking With {target}")
-    random.shuffle(ports)
+def service_name(port):
+    try:
+        return socket.getservbyport(port, "tcp")
+    except OSError:
+        return ""
 
-    for port in ports:
-        queue.put(port)
-    print(f"[DEBUG] Ports added to queue: {ports}")
 
-    thread_list = []
-    for _ in range(threads):
-        thread = threading.Thread(target=worker, args=(target, timeout, decoys, fragment))
-        thread_list.append(thread)
-        thread.start()
+def is_privileged():
+    if os.name == "nt":
+        try:
+            import ctypes
+            return bool(ctypes.windll.shell32.IsUserAnAdmin())
+        except Exception:
+            return False
+    return os.geteuid() == 0
 
-    queue.join()
 
-    for thread in thread_list:
-        thread.join()
+# ---------------------------------------------------------------- banner grabbing
 
-# Argument parsing
-parser = argparse.ArgumentParser(description="Hold your butts here we goooo")
-parser.add_argument("target", help="Target IP address or hostname")
-parser.add_argument("-p", "--ports", help="Comma-separated list of ports to scan, e.g., 22,80,443")
-parser.add_argument("-t", "--threads", type=int, default=10, help="Number of threads to use")
-parser.add_argument("--timeout", type=float, default=0.5, help="Socket timeout duration")
-parser.add_argument("-d", "--decoys", help="Comma-separated list of decoy IPs for stealth scanning")
-parser.add_argument("-f", "--fragment", action="store_true", help="Enable packet fragmentation for evasion")
-parser.add_argument("-o", "--output", help="Output file to save scan results")
-args = parser.parse_args()
+def grab_banner(host, ip, port, timeout):
+    """Read what the service says first. Silent services get a HEAD request,
+    over TLS for TLS ports, so web servers report their status and Server header."""
+    try:
+        sock = socket.create_connection((ip, port), timeout=timeout)
+    except OSError:
+        return ""
+    try:
+        sock.settimeout(timeout)
+        if port in TLS_PORTS:
+            # Banner grabbing only: no credentials or data are sent, and scanners must be
+            # able to read services with self-signed or mismatched certificates.
+            ctx = ssl.create_default_context()
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+            sock = ctx.wrap_socket(sock, server_hostname=host)
+        data = b""
+        if port not in TLS_PORTS and port not in HTTP_PORTS:
+            try:
+                data = sock.recv(1024)
+            except (socket.timeout, OSError):
+                data = b""
+        if not data:
+            sock.sendall(f"HEAD / HTTP/1.0\r\nHost: {host}\r\nUser-Agent: ScanMe\r\n\r\n".encode())
+            try:
+                data = sock.recv(2048)
+            except (socket.timeout, OSError):
+                data = b""
+        text = data.decode("utf-8", errors="replace").strip()
+        if text.startswith("HTTP/"):
+            lines = text.splitlines()
+            server = next((l.split(":", 1)[1].strip() for l in lines if l.lower().startswith("server:")), "")
+            return lines[0] + (f" | Server: {server}" if server else "")
+        return text.splitlines()[0][:120] if text else ""
+    except (OSError, ssl.SSLError):
+        return ""
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
 
-# Check if target is a single IP or a list
-if ',' in args.target:
-    print(colored("[*] Scanning multiple fuckers", "yellow"))
-    targets = args.target.split(',')
-else:
-    targets = [args.target]
 
-# Parse ports from comma-separated list
-if args.ports:
-    port_list = [int(port.strip()) for port in args.ports.split(',')]
-else:
-    port_list = list(range(1, 101))
+# ---------------------------------------------------------------- connect scan
 
-# Start scanning
-for target in targets:
-    scan(target.strip(), port_list, args.threads, args.timeout, args.decoys, args.fragment)
+def connect_probe(ip, port, timeout):
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.settimeout(timeout)
+    try:
+        sock.connect((ip, port))
+        return "open"
+    except ConnectionRefusedError:
+        return "closed"
+    except (socket.timeout, OSError):
+        return "filtered"
+    finally:
+        sock.close()
 
-# Output results to file if specified
-if args.output:
-    with open(args.output, "w") as file:
-        for port, banner in open_ports:
-            file.write(f"Port {port} is open: {banner}\n")
-    print(colored(f"[*] Results saved to {args.output}", "blue"))
+
+def connect_scan(ip, ports, timeout, threads, delay):
+    states = {}
+
+    def task(port):
+        if delay:
+            time.sleep(random.uniform(0, delay))
+        states[port] = connect_probe(ip, port, timeout)
+
+    with ThreadPoolExecutor(max_workers=threads) as pool:
+        list(pool.map(task, ports))
+    return states
+
+
+# ---------------------------------------------------------------- SYN scan (scapy)
+
+def syn_scan(ip, ports, timeout, decoys, fragment, delay, retries):
+    """Send SYN probes from one source port and read every reply with a sniffer.
+
+    Matching replies by source port (instead of scapy's sr1) is what makes
+    fragmented probes work: a reply never matches the fragments it answers.
+    """
+    from scapy.all import IP, TCP, ICMP, AsyncSniffer, conf, send
+
+    loopback = ipaddress.ip_address(ip).is_loopback
+    if loopback:
+        from scapy.all import L3RawSocket
+        conf.L3socket = L3RawSocket
+
+    sport = random.randint(40000, 60000)
+    states = {p: "filtered" for p in ports}
+    lock = threading.Lock()
+
+    def on_reply(pkt):
+        if pkt.haslayer(TCP) and pkt[IP].src == ip and pkt[TCP].dport == sport:
+            port = pkt[TCP].sport
+            if port not in states:
+                return
+            flags = int(pkt[TCP].flags)
+            with lock:
+                if flags & 0x12 == 0x12:          # SYN-ACK
+                    states[port] = "open"
+                elif flags & 0x04 and states[port] != "open":   # RST
+                    states[port] = "closed"
+        elif pkt.haslayer(ICMP) and pkt[ICMP].type == 3 and pkt[ICMP].code in ICMP_FILTERED_CODES:
+            inner = pkt[ICMP].payload
+            if inner.haslayer(TCP) and inner[TCP].sport == sport and inner[TCP].dport in states:
+                with lock:
+                    states[inner[TCP].dport] = "filtered"
+
+    bpf = f"src host {ip} and ((tcp and dst port {sport}) or icmp)"
+    sniffer = AsyncSniffer(filter=bpf, prn=on_reply, store=False,
+                           iface=conf.loopback_name if loopback else None)
+    sniffer.start()
+    time.sleep(0.5)  # give the sniffer time to attach
+
+    try:
+        for attempt in range(retries + 1):
+            pending = [p for p in ports if states[p] == "filtered"]
+            if not pending:
+                break
+            random.shuffle(pending)
+            for port in pending:
+                for decoy in decoys:
+                    send(IP(src=decoy, dst=ip) / TCP(sport=random.randint(1025, 65535), dport=port, flags="S"),
+                         verbose=False)
+                probe = IP(dst=ip) / TCP(sport=sport, dport=port, flags="S", seq=random.randint(0, 2**32 - 1))
+                send(probe.fragment(8) if fragment else probe, verbose=False)
+                if delay:
+                    time.sleep(random.uniform(0, delay))
+            time.sleep(timeout)
+    finally:
+        sniffer.stop()
+    return states
+
+
+# ---------------------------------------------------------------- main
+
+def scan_target(target, args, mode):
+    try:
+        ip = socket.gethostbyname(target)
+    except OSError as e:
+        print(colored(f"[!] Cannot resolve {target}: {e}", "red"))
+        return None
+
+    ports = list(args.ports)
+    if not args.no_randomize:
+        random.shuffle(ports)
+    print(colored(f"\n[*] Scanning {target} ({ip}): {len(ports)} ports, {mode} scan", "cyan"))
+    started = time.time()
+
+    if mode == "syn":
+        states = syn_scan(ip, ports, args.timeout, args.decoys, args.fragment, args.delay, args.retries)
+    else:
+        states = connect_scan(ip, ports, args.timeout, args.threads, args.delay)
+
+    open_ports = sorted(p for p, s in states.items() if s == "open")
+    banners = {}
+    if open_ports and not args.no_banners:
+        with ThreadPoolExecutor(max_workers=min(args.threads, len(open_ports))) as pool:
+            for port, banner in zip(open_ports, pool.map(lambda p: grab_banner(target, ip, p, args.timeout + 1), open_ports)):
+                banners[port] = banner
+
+    results = []
+    for port in sorted(states):
+        state = states[port]
+        if state != "open" and not args.show_closed:
+            continue
+        results.append({"port": port, "state": state, "service": service_name(port), "banner": banners.get(port, "")})
+        color = {"open": "green", "closed": "red"}.get(state, "yellow")
+        line = f"  {port:>5}/tcp  {state:<9} {service_name(port):<14} {banners.get(port, '')}"
+        print(colored(line.rstrip(), color))
+
+    counts = {s: sum(1 for v in states.values() if v == s) for s in ("open", "closed", "filtered")}
+    print(colored(f"[*] Done in {time.time() - started:.1f}s: {counts['open']} open, "
+                  f"{counts['closed']} closed, {counts['filtered']} filtered", "cyan"))
+    return {"target": target, "ip": ip, "mode": mode, "results": results, "counts": counts}
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="ScanMe: TCP port scanner with SYN scanning, decoys, fragmentation and banner grabbing. "
+                    "Only scan hosts you are authorized to test.")
+    parser.add_argument("target", help="host or IP; several can be comma-separated")
+    parser.add_argument("-p", "--ports", default="1-1024", help="ports and ranges, e.g. 22,80,8000-8100 (default 1-1024)")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("-sS", "--syn", action="store_true", help="SYN scan with raw packets (needs root, or Npcap on Windows)")
+    mode.add_argument("-sT", "--connect", action="store_true", help="full TCP connect scan (no privileges needed)")
+    parser.add_argument("-t", "--threads", type=int, default=50, help="threads for connect scans and banners (default 50)")
+    parser.add_argument("--timeout", type=float, default=None,
+                        help="seconds to wait for replies (default 1.0; 2.5 for connect scans on Windows, "
+                             "which takes about 2 seconds to refuse a closed port)")
+    parser.add_argument("--retries", type=int, default=1, help="extra SYN rounds for unanswered ports (default 1)")
+    parser.add_argument("--delay", type=float, default=0.0, help="random delay up to N seconds between probes")
+    parser.add_argument("-d", "--decoys", default="", help="comma-separated decoy source IPs (SYN scan only)")
+    parser.add_argument("-f", "--fragment", action="store_true", help="split SYN probes into 8-byte IP fragments (SYN scan only)")
+    parser.add_argument("--no-randomize", action="store_true", help="scan ports in order")
+    parser.add_argument("--no-banners", action="store_true", help="skip banner grabbing")
+    parser.add_argument("--show-closed", action="store_true", help="list closed and filtered ports too")
+    parser.add_argument("-o", "--output", help="save results; .json gives JSON, anything else plain text")
+    args = parser.parse_args()
+
+    try:
+        args.ports = parse_ports(args.ports)
+    except ValueError as e:
+        parser.error(str(e))
+    args.decoys = [d.strip() for d in args.decoys.split(",") if d.strip()]
+
+    privileged = is_privileged()
+    if args.syn or args.decoys or args.fragment:
+        mode = "syn"
+        if not privileged:
+            parser.error("SYN scans, decoys and fragmentation send raw packets: run as root (sudo), "
+                         "or as Administrator with Npcap on Windows. Use -sT for a connect scan.")
+    elif args.connect:
+        mode = "connect"
+    else:
+        mode = "syn" if privileged else "connect"
+    if args.timeout is None:
+        args.timeout = 2.5 if (os.name == "nt" and mode == "connect") else 1.0
+
+    reports = []
+    try:
+        for target in (t.strip() for t in args.target.split(",") if t.strip()):
+            report = scan_target(target, args, mode)
+            if report:
+                reports.append(report)
+    except KeyboardInterrupt:
+        print(colored("\n[!] Interrupted.", "red"))
+
+    if args.output and reports:
+        with open(args.output, "w", encoding="utf-8") as fh:
+            if args.output.lower().endswith(".json"):
+                json.dump(reports, fh, indent=2)
+            else:
+                for r in reports:
+                    fh.write(f"# {r['target']} ({r['ip']}), {r['mode']} scan\n")
+                    for row in r["results"]:
+                        fh.write(f"{row['port']}/tcp {row['state']} {row['service']} {row['banner']}".rstrip() + "\n")
+        print(colored(f"[*] Results saved to {args.output}", "blue"))
+    return 0 if reports else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
