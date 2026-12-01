@@ -1,9 +1,16 @@
 # ScanMe
 
+[![test](https://github.com/Wh1teHatUn1c0rn/ScanMe/actions/workflows/test.yml/badge.svg)](https://github.com/Wh1teHatUn1c0rn/ScanMe/actions/workflows/test.yml)
+[![release](https://img.shields.io/github/v/release/Wh1teHatUn1c0rn/ScanMe)](https://github.com/Wh1teHatUn1c0rn/ScanMe/releases/latest)
+[![python](https://img.shields.io/badge/python-3.10%E2%80%933.14-blue)](pyproject.toml)
+[![license](https://img.shields.io/github/license/Wh1teHatUn1c0rn/ScanMe)](LICENSE)
+
 A multithreaded TCP port scanner written in Python, with SYN scanning, decoys,
 IP fragmentation, randomized port order and banner grabbing.
 
 Only scan hosts you own or are authorized to test.
+
+![ScanMe connect scan of three ports: 22 filtered, 80 and 443 open with their banners](docs/demo.svg)
 
 ## Features
 
@@ -23,34 +30,49 @@ Only scan hosts you own or are authorized to test.
 ## Install
 
 ```bash
-git clone https://github.com/Wh1teHatUn1c0rn/ScanMe.git
-cd ScanMe
-pip install -r requirements.txt
+pipx install git+https://github.com/Wh1teHatUn1c0rn/ScanMe.git     # puts `scanme` on your PATH
 ```
+
+From a clone instead: `pip install -r requirements.txt`, then run `python3 scanme.py`. Each [release](https://github.com/Wh1teHatUn1c0rn/ScanMe/releases) also carries a wheel.
 
 ## Usage
 
 ```bash
 # connect scan of the first 1024 ports, no privileges needed
-python3 scanme.py scanme.example.com -sT
+scanme scanme.example.com -sT
 
 # SYN scan of chosen ports and ranges
-sudo python3 scanme.py 10.0.0.5 -sS -p 22,80,443,8000-8100
+sudo scanme 10.0.0.5 -sS -p 22,80,443,8000-8100
 
 # SYN scan with two decoys and fragmented probes, slowed down a little
-sudo python3 scanme.py 10.0.0.5 -p 1-1000 -d 10.0.0.23,10.0.0.42 -f --delay 0.05
+sudo scanme 10.0.0.5 -p 1-1000 -d 10.0.0.23,10.0.0.42 -f --delay 0.05
 
 # several targets, every port state listed, results saved as JSON
-sudo python3 scanme.py 10.0.0.5,10.0.0.6 -p 1-1024 --show-closed -o results.json
+sudo scanme 10.0.0.5,10.0.0.6 -p 1-1024 --show-closed -o results.json
 ```
 
-Run `python3 scanme.py -h` for every option.
+Run `scanme -h` for every option. If `sudo` cannot find a `scanme` installed with pipx, run `sudo "$(which scanme)" ...`.
 
 ## Notes
 
 - Decoy packets carry spoofed source addresses. Many networks drop those at the edge (egress filtering), so decoys work best on the local segment.
 - Windows takes about 2 seconds to refuse a connection to a closed port, so connect scans on Windows default to a 2.5 second timeout. A shorter `--timeout` there reports closed ports as filtered.
 - On Linux the kernel answers a SYN-ACK to a SYN scan with a RST, so half-open probes do not leave connections hanging on the target.
+
+## Tests
+
+```bash
+pip install -r requirements.txt pytest
+pytest
+```
+
+- **Real local services:** open, closed and banner-grabbing checks run against services the tests start on 127.0.0.1. That covers a service that speaks first, a silent web server that answers `HEAD`, and a closed port.
+- **SYN logic with real scapy packets:**
+  - SYN-ACK, RST and ICMP-unreachable replies are classified correctly.
+  - A full SYN scan runs against a simulated host, with and without fragmentation, and counts the decoy probes.
+- **Command line:** JSON output, and the refusal to send raw packets without privileges.
+
+GitHub Actions runs the suite on Python 3.10 to 3.14 on Linux, plus Windows. It also checks that the built package installs and runs.
 
 ## License
 

@@ -22,6 +22,8 @@ except ImportError:  # colors are optional
     def colored(text, *_args, **_kwargs):
         return text
 
+__version__ = "2.0.0"
+
 TLS_PORTS = {443, 465, 636, 853, 993, 995, 8443}
 HTTP_PORTS = {80, 81, 591, 3000, 5000, 8000, 8008, 8080, 8081, 8888}
 # ICMP "destination unreachable" codes that mean a firewall dropped the probe
@@ -143,13 +145,34 @@ def connect_scan(ip, ports, timeout, threads, delay):
 
 # ---------------------------------------------------------------- SYN scan (scapy)
 
+def classify_reply(pkt, ip, sport, states, lock=None):
+    """Update `states` from one sniffed packet: SYN-ACK open, RST closed, ICMP unreachable filtered."""
+    from scapy.all import IP, TCP, ICMP
+    lock = lock or threading.Lock()
+    if pkt.haslayer(TCP) and pkt.haslayer(IP) and pkt[IP].src == ip and pkt[TCP].dport == sport:
+        port = pkt[TCP].sport
+        if port not in states:
+            return
+        flags = int(pkt[TCP].flags)
+        with lock:
+            if flags & 0x12 == 0x12:                              # SYN-ACK
+                states[port] = "open"
+            elif flags & 0x04 and states[port] != "open":         # RST
+                states[port] = "closed"
+    elif pkt.haslayer(ICMP) and pkt[ICMP].type == 3 and pkt[ICMP].code in ICMP_FILTERED_CODES:
+        inner = pkt[ICMP].payload
+        if inner.haslayer(TCP) and inner[TCP].sport == sport and inner[TCP].dport in states:
+            with lock:
+                states[inner[TCP].dport] = "filtered"
+
+
 def syn_scan(ip, ports, timeout, decoys, fragment, delay, retries):
     """Send SYN probes from one source port and read every reply with a sniffer.
 
     Matching replies by source port (instead of scapy's sr1) is what makes
     fragmented probes work: a reply never matches the fragments it answers.
     """
-    from scapy.all import IP, TCP, ICMP, AsyncSniffer, conf, send
+    from scapy.all import IP, TCP, AsyncSniffer, conf, send
 
     loopback = ipaddress.ip_address(ip).is_loopback
     if loopback:
@@ -161,21 +184,7 @@ def syn_scan(ip, ports, timeout, decoys, fragment, delay, retries):
     lock = threading.Lock()
 
     def on_reply(pkt):
-        if pkt.haslayer(TCP) and pkt[IP].src == ip and pkt[TCP].dport == sport:
-            port = pkt[TCP].sport
-            if port not in states:
-                return
-            flags = int(pkt[TCP].flags)
-            with lock:
-                if flags & 0x12 == 0x12:          # SYN-ACK
-                    states[port] = "open"
-                elif flags & 0x04 and states[port] != "open":   # RST
-                    states[port] = "closed"
-        elif pkt.haslayer(ICMP) and pkt[ICMP].type == 3 and pkt[ICMP].code in ICMP_FILTERED_CODES:
-            inner = pkt[ICMP].payload
-            if inner.haslayer(TCP) and inner[TCP].sport == sport and inner[TCP].dport in states:
-                with lock:
-                    states[inner[TCP].dport] = "filtered"
+        classify_reply(pkt, ip, sport, states, lock)
 
     bpf = f"src host {ip} and ((tcp and dst port {sport}) or icmp)"
     sniffer = AsyncSniffer(filter=bpf, prn=on_reply, store=False,
@@ -246,10 +255,12 @@ def scan_target(target, args, mode):
     return {"target": target, "ip": ip, "mode": mode, "results": results, "counts": counts}
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(
+        prog="scanme",
         description="ScanMe: TCP port scanner with SYN scanning, decoys, fragmentation and banner grabbing. "
                     "Only scan hosts you are authorized to test.")
+    parser.add_argument("--version", action="version", version=f"ScanMe {__version__}")
     parser.add_argument("target", help="host or IP; several can be comma-separated")
     parser.add_argument("-p", "--ports", default="1-1024", help="ports and ranges, e.g. 22,80,8000-8100 (default 1-1024)")
     mode = parser.add_mutually_exclusive_group()
@@ -267,7 +278,7 @@ def main():
     parser.add_argument("--no-banners", action="store_true", help="skip banner grabbing")
     parser.add_argument("--show-closed", action="store_true", help="list closed and filtered ports too")
     parser.add_argument("-o", "--output", help="save results; .json gives JSON, anything else plain text")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     try:
         args.ports = parse_ports(args.ports)

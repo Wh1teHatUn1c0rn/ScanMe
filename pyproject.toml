@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "scanme-portscanner"
+dynamic = ["version"]
+description = "Multithreaded TCP port scanner: SYN and connect scans, decoys, IP fragmentation, randomized order and banner grabbing."
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Vuk Markovic" }]
+keywords = ["port-scanner", "syn-scan", "scapy", "banner-grabbing", "penetration-testing", "security"]
+classifiers = [
+    "Environment :: Console",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Topic :: Security",
+    "Topic :: System :: Networking",
+]
+dependencies = ["scapy>=2.5", "termcolor>=2.0"]
+
+[project.urls]
+Homepage = "https://github.com/Wh1teHatUn1c0rn/ScanMe"
+
+[project.scripts]
+scanme = "scanme:main"
+
+[tool.setuptools]
+py-modules = ["scanme"]
+
+[tool.setuptools.dynamic]
+version = { attr = "scanme.__version__" }
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
