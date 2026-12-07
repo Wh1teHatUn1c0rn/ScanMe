@@ -10,6 +10,12 @@ randomized port order and banner grabbing. Only scan hosts you own or are author
 
 ![ScanMe connect scan of three ports: 22 filtered, 80 and 443 open with their banners](docs/demo.svg)
 
+## Architecture
+
+![ScanMe architecture: port scheduler, SYN or connect probes, reply matching, classification and banner grabbing](docs/architecture.drawio.svg)
+
+The SVG carries its draw.io source, so it opens for editing in [draw.io](https://app.diagrams.net).
+
 ## Features
 
 - **SYN scan** (`-sS`, raw half-open probes via scapy; needs root/Admin+Npcap) and **connect scan**
